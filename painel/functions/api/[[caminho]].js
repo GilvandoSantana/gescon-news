@@ -1,7 +1,7 @@
 // API do painel GesCon News (Cloudflare Pages Functions + D1).
 const json = (obj, status = 200, headers = {}) =>
   new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...headers } });
-const erro = (msg, status = 400) => json({ erro: msg }, status);
+const erro = (msg, status = 400, headers = {}) => json({ erro: msg }, status, headers);
 const agora = () => new Date().toISOString();
 const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 const rand = (n = 32) => hex(crypto.getRandomValues(new Uint8Array(n)));
@@ -13,25 +13,147 @@ async function hashSenha(senha, salt) {
   return hex(bits);
 }
 
+const sha256hex = async (texto) => hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(texto)));
+
 function cookie(req, nome) {
   const m = (req.headers.get("cookie") || "").match(new RegExp(`(?:^|; )${nome}=([^;]*)`));
   return m ? m[1] : null;
 }
 
+// ---- Sessões (item 36): token guardado só como hash, 7 dias renováveis ----
+// Na coluna token fica "sha256:<hash do token do cookie>". Sessão antiga em
+// texto puro continua valendo e é promovida para hash no primeiro uso —
+// ninguém é deslogado no deploy e o texto puro some do banco.
+const SESSAO_DIAS = 7;
+const tokenGuardado = async (token) => "sha256:" + (await sha256hex(token));
+const cookieSessao = (token) =>
+  `news_sessao=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSAO_DIAS * 86400}`;
+
+async function varrerSessoesLegadas(env) {
+  // Oportunista e tolerante a falha: promove sessões em texto puro para
+  // hash, limita a validade a 7 dias e apaga as já vencidas.
+  try {
+    await env.DB.prepare("DELETE FROM sessoes WHERE expira_em < ?").bind(agora()).run();
+    const teto = new Date(Date.now() + SESSAO_DIAS * 864e5).toISOString();
+    const legadas = (await env.DB.prepare("SELECT token, expira_em FROM sessoes WHERE token NOT LIKE 'sha256:%'").all()).results;
+    for (const s of legadas) {
+      await env.DB.prepare("UPDATE sessoes SET token = ?, expira_em = ? WHERE token = ?")
+        .bind(await tokenGuardado(s.token), s.expira_em < teto ? s.expira_em : teto, s.token).run();
+    }
+  } catch { /* tenta de novo na próxima abertura */ }
+}
+
 async function usuarioLogado(env, req) {
   const t = cookie(req, "news_sessao");
   if (!t) return null;
-  const s = await env.DB.prepare("SELECT u.id, u.usuario, u.papel, s.expira_em FROM sessoes s JOIN usuarios u ON u.id = s.usuario_id WHERE s.token = ?").bind(t).first();
+  const guardado = await tokenGuardado(t);
+  let s = await env.DB.prepare("SELECT u.id, u.usuario, u.papel, s.expira_em, s.token FROM sessoes s JOIN usuarios u ON u.id = s.usuario_id WHERE s.token = ?").bind(guardado).first();
+  if (!s) {
+    // Sessão antiga em texto puro: aceita e promove para hash na hora.
+    s = await env.DB.prepare("SELECT u.id, u.usuario, u.papel, s.expira_em, s.token FROM sessoes s JOIN usuarios u ON u.id = s.usuario_id WHERE s.token = ?").bind(t).first();
+    if (s && s.expira_em >= agora()) {
+      const teto = new Date(Date.now() + SESSAO_DIAS * 864e5).toISOString();
+      const expira = s.expira_em < teto ? s.expira_em : teto;
+      try {
+        await env.DB.prepare("UPDATE sessoes SET token = ?, expira_em = ? WHERE token = ?").bind(guardado, expira, t).run();
+        s = { ...s, token: guardado, expira_em: expira };
+      } catch { /* segue logado; promove na próxima */ }
+    }
+  }
   if (!s || s.expira_em < agora()) return null;
   return s;
 }
 
 async function abrirSessao(env, usuarioId) {
   const token = rand(32);
-  const expira = new Date(Date.now() + 30 * 864e5).toISOString();
-  await env.DB.prepare("INSERT INTO sessoes (token, usuario_id, expira_em) VALUES (?, ?, ?)").bind(token, usuarioId, expira).run();
-  return `news_sessao=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${30 * 86400}`;
+  const expira = new Date(Date.now() + SESSAO_DIAS * 864e5).toISOString();
+  await env.DB.prepare("INSERT INTO sessoes (token, usuario_id, expira_em) VALUES (?, ?, ?)").bind(await tokenGuardado(token), usuarioId, expira).run();
+  return cookieSessao(token);
 }
+
+// ---- Rate-limit de login (item 36), contadores no D1, fail-open ----
+// Chaves hasheadas (sem IP/usuário em claro). Tentativa já bloqueada não
+// incrementa nem estende o bloqueio. Erro no contador nunca impede login
+// com senha correta.
+const LIMITES = [
+  { tipo: "ip+usuario", max: 5, janelaSeg: 15 * 60, bloqueioSeg: 15 * 60 },
+  { tipo: "ip", max: 20, janelaSeg: 15 * 60, bloqueioSeg: 15 * 60 },
+  { tipo: "usuario", max: 30, janelaSeg: 60 * 60, bloqueioSeg: 10 * 60 },
+];
+
+async function chavesLimite(req, usuario) {
+  const ip = req.headers.get("cf-connecting-ip") || "sem-ip";
+  const valores = { "ip+usuario": `${ip}|${usuario}`, ip, usuario };
+  const out = [];
+  for (const l of LIMITES) out.push({ ...l, chave: await sha256hex(`login:${l.tipo}:${valores[l.tipo]}`) });
+  return out;
+}
+
+async function garantirTabelaLimite(env) {
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS login_tentativas (chave TEXT PRIMARY KEY, falhas INTEGER NOT NULL DEFAULT 0, janela_inicio INTEGER NOT NULL, bloqueado_ate INTEGER NOT NULL DEFAULT 0, atualizado_em INTEGER NOT NULL)"
+  ).run();
+}
+
+/** Segundos restantes de bloqueio, ou 0 se pode tentar. */
+async function bloqueioRestante(env, chaves) {
+  try {
+    await garantirTabelaLimite(env);
+    const agoraSeg = Math.floor(Date.now() / 1000);
+    let restante = 0;
+    for (const c of chaves) {
+      const r = await env.DB.prepare("SELECT bloqueado_ate FROM login_tentativas WHERE chave = ?").bind(c.chave).first();
+      if (r && r.bloqueado_ate > agoraSeg) restante = Math.max(restante, r.bloqueado_ate - agoraSeg);
+    }
+    return restante;
+  } catch {
+    return 0; // fail-open
+  }
+}
+
+async function registrarFalhaLogin(env, chaves) {
+  try {
+    await garantirTabelaLimite(env);
+    const agoraSeg = Math.floor(Date.now() / 1000);
+    await env.DB.prepare("DELETE FROM login_tentativas WHERE atualizado_em < ?").bind(agoraSeg - 86400).run();
+    for (const c of chaves) {
+      await env.DB.prepare(
+        `INSERT INTO login_tentativas (chave, falhas, janela_inicio, bloqueado_ate, atualizado_em)
+         VALUES (?, 1, ?, 0, ?)
+         ON CONFLICT(chave) DO UPDATE SET
+           falhas = CASE WHEN ? - janela_inicio >= ? THEN 1 ELSE falhas + 1 END,
+           bloqueado_ate = CASE
+             WHEN (CASE WHEN ? - janela_inicio >= ? THEN 1 ELSE falhas + 1 END) >= ? THEN ? + ?
+             ELSE bloqueado_ate END,
+           janela_inicio = CASE WHEN ? - janela_inicio >= ? THEN ? ELSE janela_inicio END,
+           atualizado_em = ?`
+      ).bind(
+        c.chave, agoraSeg, agoraSeg,
+        agoraSeg, c.janelaSeg,
+        agoraSeg, c.janelaSeg, c.max, agoraSeg, c.bloqueioSeg,
+        agoraSeg, c.janelaSeg, agoraSeg,
+        agoraSeg
+      ).run();
+    }
+  } catch { /* fail-open */ }
+}
+
+async function limparFalhasLogin(env, chaves) {
+  try {
+    // Sucesso limpa ip+usuario e usuario, mas não o balde só-IP (senão quem
+    // tem uma conta reseta o próprio limite de tentativas em massa).
+    for (const c of chaves.filter((x) => x.tipo !== "ip")) {
+      await env.DB.prepare("DELETE FROM login_tentativas WHERE chave = ?").bind(c.chave).run();
+    }
+  } catch { /* fail-open */ }
+}
+
+const respostaBloqueio = (segundos) => {
+  const minutos = Math.max(1, Math.ceil(segundos / 60));
+  return erro(`Muitas tentativas de login. Tente novamente em ${minutos} minuto${minutos !== 1 ? "s" : ""}.`, 429, {
+    "retry-after": String(segundos),
+  });
+};
 
 const ISO = /^\d{4}-\d{2}-\d{2}$/;
 const lista = (v, max = 20) => (Array.isArray(v) ? v : []).map((x) => String(x).trim()).filter(Boolean).slice(0, max);
@@ -74,10 +196,27 @@ export async function onRequest({ request, env, params }) {
   if (rota === "estado" && metodo === "GET") {
     const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM usuarios").first();
     const eu = await usuarioLogado(env, request);
-    return json({ precisaCriarPrimeiro: n.n === 0, eu: eu ? { usuario: eu.usuario, papel: eu.papel } : null });
+    const headers = {};
+    if (eu) {
+      await varrerSessoesLegadas(env);
+      // Renovação deslizante: restando menos de 6 dias, estende para 7.
+      const restaMs = new Date(eu.expira_em).getTime() - Date.now();
+      const t = cookie(request, "news_sessao");
+      if (t && restaMs < (SESSAO_DIAS - 1) * 864e5) {
+        try {
+          const expira = new Date(Date.now() + SESSAO_DIAS * 864e5).toISOString();
+          await env.DB.prepare("UPDATE sessoes SET expira_em = ? WHERE token = ?").bind(expira, await tokenGuardado(t)).run();
+          headers["set-cookie"] = cookieSessao(t);
+        } catch { /* renovação é oportunista */ }
+      }
+    }
+    return json({ precisaCriarPrimeiro: n.n === 0, eu: eu ? { usuario: eu.usuario, papel: eu.papel } : null }, 200, headers);
   }
 
   if (rota === "primeiro-acesso" && metodo === "POST") {
+    const chaves = (await chavesLimite(request, "")).filter((c) => c.tipo === "ip");
+    const restante = await bloqueioRestante(env, chaves);
+    if (restante > 0) return respostaBloqueio(restante);
     const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM usuarios").first();
     if (n.n > 0) return erro("Já existe usuário. Entre com o seu login.", 403);
     const b = await corpo();
@@ -92,15 +231,27 @@ export async function onRequest({ request, env, params }) {
 
   if (rota === "entrar" && metodo === "POST") {
     const b = await corpo();
-    const u = await env.DB.prepare("SELECT * FROM usuarios WHERE usuario = ?").bind(String(b.usuario || "").trim().toLowerCase()).first();
-    const h = u ? await hashSenha(String(b.senha || ""), u.senha_salt) : "";
-    if (!u || !iguais(h, u.senha_hash)) return erro("Usuário ou senha incorretos.", 401);
+    const usuario = String(b.usuario || "").trim().toLowerCase().slice(0, 60);
+    const senha = String(b.senha || "").slice(0, 200);
+    const chaves = await chavesLimite(request, usuario);
+    const restante = await bloqueioRestante(env, chaves);
+    if (restante > 0) return respostaBloqueio(restante);
+    const u = await env.DB.prepare("SELECT * FROM usuarios WHERE usuario = ?").bind(usuario).first();
+    // PBKDF2 também para usuário inexistente (salt descartável): o tempo de
+    // resposta não revela se a conta existe.
+    const h = await hashSenha(senha, u ? u.senha_salt : "salt-descartavel");
+    if (!u || !iguais(h, u.senha_hash)) {
+      await registrarFalhaLogin(env, chaves);
+      return erro("Usuário ou senha incorretos.", 401);
+    }
+    await limparFalhasLogin(env, chaves);
+    await varrerSessoesLegadas(env);
     return json({ ok: true }, 200, { "set-cookie": await abrirSessao(env, u.id) });
   }
 
   if (rota === "sair" && metodo === "POST") {
     const t = cookie(request, "news_sessao");
-    if (t) await env.DB.prepare("DELETE FROM sessoes WHERE token = ?").bind(t).run();
+    if (t) await env.DB.prepare("DELETE FROM sessoes WHERE token IN (?, ?)").bind(await tokenGuardado(t), t).run();
     return json({ ok: true }, 200, { "set-cookie": "news_sessao=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0" });
   }
 

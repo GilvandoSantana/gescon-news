@@ -24,3 +24,12 @@ CREATE TABLE IF NOT EXISTS config (
   atualizado_por TEXT NOT NULL,
   atualizado_em TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS login_tentativas (
+  chave TEXT PRIMARY KEY,
+  falhas INTEGER NOT NULL DEFAULT 0,
+  janela_inicio INTEGER NOT NULL,
+  bloqueado_ate INTEGER NOT NULL DEFAULT 0,
+  atualizado_em INTEGER NOT NULL
+);
+-- sessoes.token guarda "sha256:<hash do token do cookie>" (item 36);
+-- linhas antigas em texto puro sao promovidas no primeiro uso.
